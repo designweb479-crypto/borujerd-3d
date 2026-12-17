@@ -1,0 +1,76 @@
+name: Render Borujerd video
+on:
+  workflow_dispatch:
+    inputs:
+      first: {description: 'first frame', default: '1'}
+      last: {description: 'last frame', default: '1200'}
+      jobs: {description: 'parallel jobs (max 20)', default: '20'}
+      res: {description: 'resolution', default: '1920x1080'}
+      samples: {description: 'samples', default: '96'}
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.m.outputs.matrix }}
+    steps:
+      - id: m
+        run: |
+          python3 - <<'E' >> $GITHUB_OUTPUT
+          import json
+          f,l,n=${{ inputs.first }},${{ inputs.last }},${{ inputs.jobs }}
+          tot=l-f+1; n=max(1,min(n,tot)); step=-(-tot//n)
+          ch=[{"i":i,"s":f+i*step,"e":min(l,f+(i+1)*step-1)} for i in range(n) if f+i*step<=l]
+          print("matrix="+json.dumps({"include":ch}))
+          E
+  render:
+    needs: plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 355
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJson(needs.plan.outputs.matrix) }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Blender 4.3.2
+        run: |
+          curl -sL https://download.blender.org/release/Blender4.3/blender-4.3.2-linux-x64.tar.xz | tar xJ
+          sudo apt-get update -qq && sudo apt-get install -y -qq libxi6 libxxf86vm1 libxfixes3 libxrender1 libgl1 libxkbcommon0 libsm6 ffmpeg
+      - name: Join blend
+        run: cat blend/city.blend.part* > city.blend && echo "$(cat blend/city.blend.sha256)  city.blend" | sha256sum -c
+      - name: Render ${{ matrix.s }}-${{ matrix.e }}
+        run: |
+          mkdir -p out
+          ./blender-4.3.2-linux-x64/blender -b city.blend --python scripts/gh_render.py -- ${{ matrix.s }} ${{ matrix.e }} $PWD/out ${{ inputs.res }} ${{ inputs.samples }}
+      - name: Encode segment
+        if: always()
+        run: |
+          ls out | head; n=$(ls out/*.png 2>/dev/null | wc -l); echo "frames $n"
+          [ "$n" -gt 0 ] && ffmpeg -y -framerate 24 -pattern_type glob -i 'out/*.png' -c:v libx264 -crf 18 -pix_fmt yuv420p seg_$(printf %02d ${{ matrix.i }}).mp4
+          mkdir -p still && cp "$(ls out/*.png | head -1)" still/still_$(printf %02d ${{ matrix.i }}).png || true
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: seg-${{ matrix.i }}
+          path: |
+            seg_*.mp4
+            still/*.png
+          retention-days: 7
+  join:
+    needs: render
+    if: always()
+    runs-on: ubuntu-latest
+    permissions: {contents: write}
+    steps:
+      - uses: actions/download-artifact@v4
+        with: {path: segs, merge-multiple: true}
+      - name: Concat
+        run: |
+          sudo apt-get install -y -qq ffmpeg
+          ls -la segs
+          for f in $(ls segs/seg_*.mp4 | sort); do echo "file '$PWD/$f'"; done > list.txt
+          ffmpeg -y -f concat -safe 0 -i list.txt -c copy borujerd_city.mp4
+      - uses: actions/upload-artifact@v4
+        with: {name: borujerd_city_video, path: borujerd_city.mp4, retention-days: 30}
+      - name: Release
+        env: {GH_TOKEN: '${{ github.token }}'}
+        run: gh release create "video-${{ github.run_number }}" borujerd_city.mp4 segs/still/*.png -R ${{ github.repository }} -t "Borujerd video ${{ github.run_number }}" -n "Rendered on GitHub Actions" || gh release upload "video-${{ github.run_number }}" borujerd_city.mp4 -R ${{ github.repository }}
