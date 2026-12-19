@@ -1,0 +1,113 @@
+<!doctype html>
+<html lang="fa" dir="rtl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>بروجرد سه‌بعدی</title>
+<style>
+  html,body{margin:0;height:100%;overflow:hidden;background:#cfe0ee;font-family:Tahoma,Vazirmatn,sans-serif}
+  #c{display:block;width:100%;height:100%}
+  #hud{position:fixed;top:12px;right:12px;background:rgba(20,24,30,.78);color:#eee;padding:12px 14px;border-radius:10px;font-size:13px;line-height:1.9;max-width:300px}
+  #hud b{color:#ffd27a}
+  #hud button{font:inherit;margin:3px 0 0 4px;padding:3px 9px;border:0;border-radius:6px;background:#3a6ea5;color:#fff;cursor:pointer}
+  #hud button:hover{background:#4c86c4}
+  #stat{position:fixed;bottom:10px;left:10px;color:#223;font:12px monospace;background:rgba(255,255,255,.7);padding:4px 8px;border-radius:6px;direction:ltr}
+  #hide{position:absolute;top:6px;left:8px;cursor:pointer;color:#aaa}
+</style>
+<script type="importmap">{"imports":{"three":"./lib/three.module.js","three/addons/":"./lib/jsm/"}}</script>
+</head>
+<body>
+<canvas id="c"></canvas>
+<div id="hud"><span id="hide">✕</span>
+<b>بروجرد سه‌بعدی</b> — مقیاس واقعی (متر)<br>
+موس چپ: جابه‌جایی · موس راست: چرخش · چرخ موس: زوم<br>
+کیبورد: W A S D حرکت · Q / E پایین و بالا · Shift سریع‌تر<br>
+<span>رفتن به:</span><br>
+<button data-p="683.8,169.6">مسجد جامع</button><button data-p="243.7,52.6">مسجد سلطانی</button><button data-p="325.5,81.5">بازار</button><button data-p="906.2,-1674">زیرگذر امام</button><button data-p="0,0,1">نمای کل</button>
+</div>
+<div id="stat"></div>
+<script type="module">
+import * as THREE from 'three';
+import {GLTFLoader} from 'three/addons/loaders/GLTFLoader.js';
+import {MapControls} from 'three/addons/controls/MapControls.js';
+import {MeshoptDecoder} from 'three/addons/libs/meshopt_decoder.module.js';
+
+const canvas=document.getElementById('c');
+const renderer=new THREE.WebGLRenderer({canvas,antialias:true,powerPreference:'high-performance'});
+renderer.setPixelRatio(Math.min(devicePixelRatio,1.5));
+renderer.setSize(innerWidth,innerHeight);
+renderer.outputColorSpace=THREE.SRGBColorSpace;
+renderer.toneMapping=THREE.ACESFilmicToneMapping; renderer.toneMappingExposure=1.05;
+const scene=new THREE.Scene();
+const SKY=new THREE.Color(0xcfe0ee); scene.background=SKY; scene.fog=new THREE.Fog(SKY,2500,7000);
+const cam=new THREE.PerspectiveCamera(55,innerWidth/innerHeight,1,9000);
+scene.add(new THREE.HemisphereLight(0xe8f1ff,0x8a7a60,1.6));
+const sun=new THREE.DirectionalLight(0xfff1dc,2.4); sun.position.set(-3000,4000,2000); scene.add(sun);
+
+const ctr=new MapControls(cam,canvas);
+ctr.enableDamping=true; ctr.dampingFactor=.08; ctr.screenSpacePanning=false;
+ctr.maxPolarAngle=Math.PI*0.495; ctr.minDistance=5; ctr.maxDistance=7000;
+// glTF coords: x east, y up, z = -north
+const go=(x,n,far)=>{const tx=x,tz=-n;
+  if(far){cam.position.set(tx+600,1800,tz+2600);ctr.target.set(tx,0,tz);}
+  else{cam.position.set(tx+140,120,tz+220);ctr.target.set(tx,20,tz);} ctr.update();};
+go(0,0,1);
+document.querySelectorAll('#hud button').forEach(b=>b.onclick=()=>{const p=b.dataset.p.split(',').map(Number);go(p[0],p[1],p[2]);});
+document.getElementById('hide').onclick=()=>document.getElementById('hud').style.display='none';
+
+// keyboard fly
+const keys={}; addEventListener('keydown',e=>keys[e.code]=true); addEventListener('keyup',e=>keys[e.code]=false);
+function fly(dt){
+  const h=Math.max(5,cam.position.y-ctr.target.y);
+  let sp=(keys.ShiftLeft||keys.ShiftRight?4:1)*Math.max(20,h*0.9)*dt;
+  const f=new THREE.Vector3(); cam.getWorldDirection(f); f.y=0; f.normalize();
+  const r=new THREE.Vector3().crossVectors(f,new THREE.Vector3(0,1,0));
+  const m=new THREE.Vector3();
+  if(keys.KeyW)m.add(f); if(keys.KeyS)m.sub(f); if(keys.KeyD)m.add(r); if(keys.KeyA)m.sub(r);
+  if(keys.KeyE)m.y+=1; if(keys.KeyQ)m.y-=1;
+  if(m.lengthSq()){m.normalize().multiplyScalar(sp);cam.position.add(m);ctr.target.add(m);}
+}
+
+// tile streaming
+const loader=new GLTFLoader(); loader.setMeshoptDecoder(MeshoptDecoder);
+const man=await (await fetch('manifest.json')).json();
+const T=man.tile;
+const tiles=man.tiles.map(t=>({...t,cx:(t.x+.5)*T,cz:-(t.y+.5)*T,cy:(t.zmin+t.zmax)/2,lod:-1,obj:null,want:-1,busy:false}));
+let inflight=0;
+function wantLod(t){
+  const dx=t.cx-cam.position.x,dz=t.cz-cam.position.z,dy=t.cy-cam.position.y;
+  const d=Math.sqrt(dx*dx+dz*dz+dy*dy*0.5);
+  if(d<900)return 0; if(d<6500)return t.has1?1:0; return -1;
+}
+function setObj(t,obj,lod){
+  if(t.obj){scene.remove(t.obj);t.obj.traverse(o=>{if(o.geometry)o.geometry.dispose();if(o.material){(Array.isArray(o.material)?o.material:[o.material]).forEach(m=>m.dispose());}});}
+  t.obj=obj;t.lod=lod;if(obj)scene.add(obj);
+}
+function stream(){
+  const order=tiles.map(t=>{t.want=wantLod(t);return t;}).filter(t=>t.want!==t.lod&&!t.busy)
+    .sort((a,b)=>((a.cx-cam.position.x)**2+(a.cz-cam.position.z)**2)-((b.cx-cam.position.x)**2+(b.cz-cam.position.z)**2));
+  for(const t of order){
+    if(t.want<0){setObj(t,null,-1);continue;}
+    if(inflight>=4)continue;
+    inflight++;t.busy=true;const lod=t.want;
+    loader.load(`tiles/t_${t.x}_${t.y}_L${lod}.glb`,g=>{
+      inflight--;t.busy=false;
+      g.scene.traverse(o=>{if(o.isMesh){o.matrixAutoUpdate=false;o.updateMatrix();}});
+      if(wantLod(t)===lod)setObj(t,g.scene,lod);
+    },undefined,()=>{inflight--;t.busy=false;if(lod===1)t.has1=false;});
+  }
+}
+tiles.forEach(t=>t.has1=t.l1!==false);
+setInterval(stream,250);
+
+const stat=document.getElementById('stat');let fr=0,acc=0;
+const clock=new THREE.Clock();
+renderer.setAnimationLoop(()=>{
+  const dt=Math.min(clock.getDelta(),.1);fly(dt);ctr.update();renderer.render(scene,cam);
+  fr++;acc+=dt;if(acc>1){const n=tiles.filter(t=>t.obj).length;
+    stat.textContent=`${Math.round(fr/acc)} fps | tiles ${n} | loading ${inflight} | tris ${(renderer.info.render.triangles/1e6).toFixed(2)}M`;fr=0;acc=0;}
+});
+addEventListener('resize',()=>{cam.aspect=innerWidth/innerHeight;cam.updateProjectionMatrix();renderer.setSize(innerWidth,innerHeight);});
+</script>
+</body>
+</html>
